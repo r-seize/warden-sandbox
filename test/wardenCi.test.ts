@@ -43,6 +43,16 @@ function writePackageLock(dir: string, packages: Record<string, { version: strin
   }));
 }
 
+function git(dir: string, args: string[]) {
+  return spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+}
+
+function initGitRepo(dir: string) {
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'user.email', 'test@test.com']);
+  git(dir, ['config', 'user.name', 'Test']);
+}
+
 afterEach(() => {
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
@@ -156,5 +166,107 @@ describe('warden ci', () => {
     };
     expect(strictJson.ok).toBe(false);
     expect(strictJson.strict?.violations.length).toBe(1);
+  });
+
+  it('--fail-on native fails on a native addon that passes the default gate', () => {
+    const dir    = makeProject();
+    const nm     = path.join(dir, 'node_modules');
+    writePackage(nm, 'native-pkg', '1.0.0');
+    fs.writeFileSync(path.join(nm, 'native-pkg', 'binding.node'), '');
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'ci-test' }));
+
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+    expect(warden(dir, ['approve', '--all']).code).toBe(0);
+
+    const plain = warden(dir, ['ci']);
+    expect(plain.code).toBe(0); // native addons are tolerated by default
+
+    const gated = warden(dir, ['ci', '--fail-on', 'native']);
+    expect(gated.code).toBe(1);
+    expect(gated.stdout).toContain('native-pkg');
+  });
+
+  it('rejects an unknown --fail-on check', () => {
+    const dir    = makeProject();
+    const nm     = path.join(dir, 'node_modules');
+    writePackage(nm, 'clean-pkg', '1.0.0');
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'ci-test' }));
+
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+
+    const result = warden(dir, ['ci', '--fail-on', 'not-a-real-check']);
+    expect(result.code).toBe(2);
+    expect(result.stdout + result.stderr).toContain('Unknown --fail-on check');
+  });
+
+  it('--baseline is purely informational without --fail-on (drift does not fail the gate)', () => {
+    const dir    = makeProject();
+    const nm     = path.join(dir, 'node_modules');
+    writePackage(nm, 'clean-pkg', '1.0.0');
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'ci-test' }));
+    initGitRepo(dir);
+
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+    expect(warden(dir, ['approve', '--all']).code).toBe(0);
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'baseline']);
+    git(dir, ['tag', 'baseline-tag']);
+
+    // A new, never-reviewed package appears after the baseline.
+    writePackage(nm, 'native-pkg', '1.0.0');
+    fs.writeFileSync(path.join(nm, 'native-pkg', 'binding.node'), '');
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+
+    const result = warden(dir, ['ci', '--baseline', 'baseline-tag']);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('baseline    ok');
+  });
+
+  it('--baseline combined with --fail-on only flags what is new since the baseline', () => {
+    const dir    = makeProject();
+    const nm     = path.join(dir, 'node_modules');
+    writePackage(nm, 'native-pkg', '1.0.0');
+    fs.writeFileSync(path.join(nm, 'native-pkg', 'binding.node'), '');
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'ci-test' }));
+    initGitRepo(dir);
+
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+    expect(warden(dir, ['approve', '--all']).code).toBe(0);
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'baseline with pre-existing native addon']);
+    git(dir, ['tag', 'baseline-tag']);
+
+    // Nothing changes — native-pkg was already present at the baseline.
+    const unchanged = warden(dir, ['ci', '--baseline', 'baseline-tag', '--fail-on', 'native']);
+    expect(unchanged.code).toBe(0);
+
+    // But the plain gate without --baseline still catches it, since it's a standing condition.
+    const plainGated = warden(dir, ['ci', '--fail-on', 'native']);
+    expect(plainGated.code).toBe(1);
+  });
+
+  it('reports a JSON summary for --fail-on and --baseline', () => {
+    const dir    = makeProject();
+    const nm     = path.join(dir, 'node_modules');
+    writePackage(nm, 'clean-pkg', '1.0.0');
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'ci-test' }));
+    initGitRepo(dir);
+
+    expect(warden(dir, ['scan', '--no-progress']).code).toBe(0);
+    expect(warden(dir, ['approve', '--all']).code).toBe(0);
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'baseline']);
+    git(dir, ['tag', 'baseline-tag']);
+
+    const result    = warden(dir, ['ci', '--fail-on', 'typosquat', '--baseline', 'baseline-tag', '--json']);
+    const parsed    = JSON.parse(result.stdout) as {
+      ok: boolean;
+      failOn: { checks: string[]; ok: boolean; violations: string[] } | null;
+      baseline: { ref: string; ok: boolean; violations: string[] } | null;
+    };
+
+    expect(parsed.ok).toBe(true);
+    expect(parsed.failOn?.checks).toEqual(['typosquat']);
+    expect(parsed.baseline?.ref).toBe('baseline-tag');
   });
 });

@@ -8,7 +8,7 @@
 
 Runtime capability sandboxing for Node.js dependencies.
 
-Warden addresses a class of supply-chain attacks where malicious code executes **at load time** (`require`/`import`), not at installation — bypassing npm's `postinstall` block. It scans your `node_modules` with static AST analysis, generates a lockfile of declared capabilities per package, and in enforcement mode creates isolated Compartments per dependency using [ses](https://github.com/endojs/endo/tree/master/packages/ses) so that a compromised package cannot access the network, filesystem, or environment variables it never declared needing.
+Warden addresses a class of supply-chain attacks where malicious code executes **at load time** (`require`/`import`), not at installation — bypassing npm's `postinstall` block. It scans your `node_modules` with static AST analysis, generates a lockfile of declared capabilities per package, and in enforcement mode creates isolated Compartments per dependency using [ses](https://github.com/endojs/endo/tree/master/packages/ses) so that a compromised package cannot access the network, filesystem, or environment variables it never declared needing. `warden install --lifecycle` extends this to the install-time case too, for the one shape of script it can actually control (see [warden install](#warden-install)); `warden probe` closes the other side of the gap, observing what the static scan can't resolve by actually loading a package's real code (see [warden probe](#warden-probe)).
 
 ## Table of Contents
 
@@ -26,6 +26,7 @@ Warden addresses a class of supply-chain attacks where malicious code executes *
   - [warden report](#warden-report)
   - [warden explain](#warden-explain)
   - [warden inspect-script](#warden-inspect-script)
+  - [warden probe](#warden-probe)
   - [warden graph](#warden-graph)
   - [warden install](#warden-install)
   - [warden update](#warden-update)
@@ -37,6 +38,7 @@ Warden addresses a class of supply-chain attacks where malicious code executes *
 - [Configuration file](#configuration-file-wardenrcjson)
 - [Lockfile format](#wardenlockjson-format)
 - [Capabilities](#capabilities)
+- [What's proven, observed, and statically detected](#whats-proven-observed-and-statically-detected)
 - [Package statuses](#package-statuses)
 - [Profiles](#profiles)
 - [Performance](#performance)
@@ -64,6 +66,13 @@ warden approve --all # mark all packages as reviewed (first time only)
 git add warden.lock.json
 ```
 
+Or, to also intercept install-time scripts from the start:
+
+```bash
+warden install --lifecycle observe   # safe default — logs, never blocks
+warden install --lifecycle sandbox   # once you've reviewed the observe-mode results
+```
+
 After that, on every dependency update:
 
 ```bash
@@ -84,6 +93,7 @@ To investigate a specific package:
 ```bash
 warden explain axios              # show which files/lines triggered each capability
 warden inspect-script axios postinstall   # sandbox-run (or review) its install-time script
+warden probe axios                # actually load it and observe what fires for real
 warden graph                      # visualise the full dependency tree with capabilities
 warden audit                      # risk breakdown across all packages
 ```
@@ -430,7 +440,7 @@ Warden Explain: axios@1.6.0
 Reviews a package's npm life-cycle scripts (`preinstall`/`install`/`postinstall`) before you approve it. These scripts run at install time, before Warden's hooks exist, so they are never sandboxed automatically — this command closes part of that gap for the common case: when the script is a direct `node <file>.js` invocation, Warden runs that file through the same observation/enforcement hooks as `warden run`, scoped to the package's own lockfile policy. Anything else (shell pipelines, `node-gyp`, prebuilt binary installers, `npm-run-all`, ...) runs outside Node's module system — Warden cannot see into it, so instead of guessing or running it unsandboxed, it runs the same static risk-pattern check `warden scan` uses on life-cycle scripts (curl/wget, base64, chmod +x, piping into a shell, ...) and prints any matches alongside the raw command for manual review.
 
 ```
-warden inspect-script <pkg> [script] [--dir <path>] [--enforce] [--profile <profile>] [--timeout <ms>]
+warden inspect-script <pkg> [script] [--dir <path>] [--enforce] [--profile <profile>] [--timeout <ms>] [--lifecycle <mode>]
 ```
 
 | Flag | Description |
@@ -441,11 +451,13 @@ warden inspect-script <pkg> [script] [--dir <path>] [--enforce] [--profile <prof
 | `--enforce` | Block capability violations instead of just logging them (same semantics as `warden run --enforce`) |
 | `--profile <profile>` | `strict`, `default`, or `lenient` |
 | `--timeout <ms>` | Kill the script if it runs longer than N milliseconds |
+| `--lifecycle <mode>` | Apply a full policy instead of just `--enforce`: `observe`, `sandbox`, or `block` — same semantics as `warden install --lifecycle` (`block` offers the allow-once/allow-always/skip decision for anything it refuses to auto-run) |
 
 ```bash
 warden inspect-script axios postinstall
 warden inspect-script some-pkg postinstall --enforce
 warden inspect-script some-pkg   # inspects every declared life-cycle script
+warden inspect-script some-pkg postinstall --lifecycle block
 ```
 
 **Example output (sandboxable):**
@@ -481,6 +493,46 @@ Warden Inspect: some-pkg — preinstall
   No known risk patterns matched — this is not a guarantee the command is safe.
   Review the command above manually before approving this package.
 ```
+
+### `warden probe`
+
+**`warden probe` executes the package's real code.** `warden scan` is 100% static — it never runs anything. `probe` is the one command that deliberately requires a package's actual entry point (`require()`/`import` on its `main`/`exports`, exactly as your application would load it) and watches which capabilities fire for real. It exists to catch what the AST scanner is honest about missing (see [Security limitations](#security-limitations)): a dynamic `require(someFunctionCall())`, a module name built at runtime, light obfuscation — anything the static scanner can't resolve, so it reports zero capabilities even though the real code does something.
+
+```
+warden probe [pkg] [--dir <path>] [--all] [--enforce] [--timeout <ms>] [--json]
+```
+
+| Flag | Description |
+|---|---|
+| `[pkg]` | Package name to probe. Omit only when using `--all`. |
+| `--dir <path>` | Project directory (default: cwd) |
+| `--all` | Probe every package in the lockfile — spawns one fresh process per package (a per-package timeout, immunity to one package's `process.exit()` killing the whole sweep, and no shared `require` cache between probes) |
+| `--enforce` | Block on the first observed violation instead of just logging it |
+| `--timeout <ms>` | Kill a probe that runs longer than this (default `10000`) |
+| `--json` | Output machine-readable JSON |
+
+```bash
+warden probe axios
+warden probe --all
+warden probe axios --enforce
+```
+
+A capability observed that the static scan never declared is recorded in `observedCapabilities` and forces the package back to `pending-review` — the same treatment `warden scan` gives a brand-new capability. A package whose observed and declared capabilities match is left untouched.
+
+**Example output:**
+
+```
+Warden Probe
+  Loads each package's real entry point and observes what it actually touches.
+  This executes third-party code — it is a runtime sample, not a security proof.
+
+  ! evasive-pkg  [NETWORK]
+      undeclared by static scan: network — forced back to pending-review
+
+  warden.lock.json updated with observed capabilities.
+```
+
+**This is a sample of one load, not full-coverage proof.** It only observes the code paths that one `require()`/`import` actually executes — a capability behind a conditional branch, a feature flag, or a code path that only runs under specific input is not necessarily triggered. A clean `probe` result means "nothing fired during this one load," not "this package can never do anything else." Treat it the same way as `approved` status elsewhere in Warden: a stronger signal than the static scan alone, never a guarantee.
 
 ### `warden graph`
 
@@ -518,13 +570,15 @@ Packages with high-risk capabilities (`[NETWORK]`, `[SPAWN]`, `[EVAL]`, `[NATIVE
 Wraps your package manager's `install` command, then automatically rescans `node_modules` (including workspace packages, see [warden scan](#warden-scan)) and reports packages needing review. All unknown flags are forwarded to the package manager. Warden auto-detects which package manager to use: if `pnpm-lock.yaml` is present it uses `pnpm`, if `yarn.lock` is present it uses `yarn`, otherwise it uses `npm`.
 
 ```
-warden install [packages...] [--approve-all] [--dir <path>] [...pm flags]
+warden install [packages...] [--approve-all] [--lifecycle <mode>] [--lifecycle-timeout <ms>] [--dir <path>] [...pm flags]
 ```
 
 | Flag | Description |
 |---|---|
 | `packages...` | Packages to install — forwarded to the package manager |
 | `--approve-all` | Auto-approve all new packages (or set `autoApprove: true` in `.wardenrc.json`) |
+| `--lifecycle <mode>` | Intercept `preinstall`/`install`/`postinstall` scripts instead of letting them run unmonitored: `observe`, `sandbox`, or `block` (or set `lifecyclePolicy` in `.wardenrc.json`). **Omitted entirely, nothing changes** — scripts run exactly as they did before this existed. |
+| `--lifecycle-timeout <ms>` | Kill a life-cycle script that runs longer than this (default `30000`) |
 | `--dir <path>` | Project directory (default: cwd) |
 
 ```bash
@@ -532,7 +586,20 @@ warden install axios
 warden install typescript --save-dev
 warden install --approve-all
 warden install some-package --legacy-peer-deps
+warden install --lifecycle sandbox
 ```
+
+**Life-cycle scripts run during `npm install`, before Warden's require/import hooks exist** — `warden scan` can only flag them afterwards, it can't act on them. `--lifecycle` closes part of that gap for the one case Warden can actually control: a script that's a direct `node <file>.js` invocation (same resolution `warden inspect-script` already uses). When `--lifecycle` is given, Warden re-runs the package manager with `--ignore-scripts` first (so nothing executes automatically), then runs each declared script itself under the chosen policy:
+
+| Mode | Behaviour |
+|---|---|
+| `observe` | Runs the script through Warden's hooks, logs any capability it triggers, never blocks |
+| `sandbox` | Runs the script through Warden's hooks in enforcement mode — blocks on the first undeclared capability (network, process-spawn, filesystem-write, ...) |
+| `block` | Refuses to run the script at all unless the package already has `lifecycleApproved: true` in `warden.lock.json` |
+
+**Anything that isn't a direct `node <file>.js` invocation — a shell pipeline, `node-gyp`, a prebuilt binary installer, `curl \| sh`, `npm-run-all`, ...** — Warden has no way to sandbox or observe it. Under `sandbox` or `block`, it is **never auto-run**: Warden shows the raw command, the same static risk patterns `warden scan` uses (curl/wget, base64, chmod +x, piping into a shell, ...), and asks for an explicit decision — `allow-once` (run it unprotected, this one time), `allow-always` (same, and remembers it via `lifecycleApproved`), or `skip` (don't run it). In a non-interactive session (CI), this always defaults to `skip` rather than guessing. Under `observe`, a non-sandboxable script just runs as the package manager would have run it anyway — Warden has no hook into it either way, so there's nothing extra to intercept.
+
+A script that triggers a capability its package didn't declare — observed under any mode — records it in `lifecycleViolations` and forces the package back to `pending-review`, exactly like a new capability found by `warden scan` would.
 
 ### `warden update`
 
@@ -623,16 +690,18 @@ pnpm-lock.yaml and yarn.lock are parsed with small, narrow, hand-written parsers
 Runs `warden integrity`, `warden verify`, and `warden audit` together as a single CI gate, with one exit code — instead of chaining three separate commands in your pipeline. `integrity` is skipped (not failed) when there is no lockfile of any kind for it to check; `audit` is informational only and never fails the gate on its own, it just surfaces the high-risk package count alongside the pass/fail result.
 
 ```
-warden ci [--dir <path>] [--strict] [--json]
+warden ci [--dir <path>] [--strict] [--fail-on <check>] [--baseline <ref>] [--json]
 ```
 
 | Flag | Description |
 |---|---|
 | `--dir <path>` | Project directory (default: cwd) |
 | `--strict` | Also fail on native addons (`unsandboxed`) and any declared life-cycle script — not just ones already flagged as risky. For teams that want zero tolerance for install-time code, period. |
-| `--json` | Output `{ ok, integrity, verify, audit, strict }` |
+| `--fail-on <check>` | Fail the gate on this check (from the committed lockfile, same source `warden audit` reports on): `new-capability`, `lifecycle-script`, `typosquat`, `unanalyzable`, `native`. Repeatable — e.g. `--fail-on new-capability --fail-on typosquat`. Also settable via `ci.failOn` in `.wardenrc.json`. |
+| `--baseline <ref>` | Compare the current lockfile against the one committed at this git ref (tag/commit/branch). Combined with `--fail-on`, only **new** occurrences since the baseline count — pre-existing issues are grandfathered in. Used alone (no `--fail-on`), it's purely informational. Also settable via `ci.baseline`. |
+| `--json` | Output `{ ok, integrity, verify, audit, strict, failOn, baseline }` |
 
-Exit codes: `0` = integrity and verify both passed (or integrity was skipped) and, under `--strict`, no strict violations either; `1` = any of those failed.
+Exit codes: `0` = everything requested passed; `1` = any of integrity/verify/`--strict`/`--fail-on`/`--baseline` failed.
 
 ```yaml
 # GitHub Actions — replaces separate integrity/verify/sarif/junit steps for a simple gate
@@ -642,7 +711,21 @@ Exit codes: `0` = integrity and verify both passed (or integrity was skipped) an
 ```bash
 warden ci
 warden ci --strict
+warden ci --fail-on new-capability --fail-on typosquat
+warden ci --baseline v1.2.0 --fail-on new-capability --fail-on native
 warden ci --json
+```
+
+`--fail-on typosquat` is worth calling out: a typosquat match is **already unconditionally enforced by `warden verify`** (see [Security limitations](#security-limitations)), independent of `--fail-on`. Listing it here never changes the outcome — it's accepted anyway so a CI config can spell out its full policy explicitly, without implying typosquats are otherwise tolerated.
+
+**Example: tolerate native addons for now, but gate everything else**
+
+```json
+{
+  "ci": {
+    "failOn": ["new-capability", "typosquat", "lifecycle-script"]
+  }
+}
 ```
 
 **Example output:**
@@ -718,7 +801,12 @@ A `.wardenrc.json` file at the project root provides defaults for CLI flags. CLI
   "registries": ["https://npm.mycompany.internal/"],
   "privateScopes": ["@acme"],
   "typosquatAllowlist": ["my-oddly-named-package"],
-  "typosquatMaxDistance": 1
+  "typosquatMaxDistance": 1,
+  "lifecyclePolicy": "observe",
+  "ci": {
+    "failOn": ["new-capability", "typosquat"],
+    "baseline": "v1.2.0"
+  }
 }
 ```
 
@@ -731,6 +819,9 @@ A `.wardenrc.json` file at the project root provides defaults for CLI flags. CLI
 | `privateScopes` | `string[]` | Scopes (e.g. `"@acme"`) `warden integrity` expects to resolve from a private registry — flags one that resolves from the public npm registry instead (scope confusion) |
 | `typosquatAllowlist` | `string[]` | Package names never flagged as a typosquat, regardless of edit distance — for a legitimately odd name that keeps tripping the heuristic |
 | `typosquatMaxDistance` | `number` | Maximum edit distance considered a typosquat match (default `1`). Raising this trades precision for recall — expect more false positives. |
+| `lifecyclePolicy` | `"observe" \| "sandbox" \| "block"` | Default for `warden install --lifecycle`. Unset (the default) means `warden install` behaves exactly as it did before this feature existed. |
+| `ci.failOn` | `string[]` | Default for `warden ci --fail-on` (repeated) |
+| `ci.baseline` | `string` | Default for `warden ci --baseline` |
 
 Create it interactively with `warden config init`, or write it manually.
 
@@ -775,12 +866,17 @@ Create it interactively with `warden config init`, or write it manually.
 | `capabilities` | `string[]` | Full list detected by static analysis. Do not edit manually. |
 | `allowedCapabilities` | `string[]?` | Set by `--capability`. The runtime enforces this restricted list instead of `capabilities`. |
 | `deniedCapabilities` | `string[]?` | Set by `--deny`. The runtime removes these from the effective capability set. |
-| `status` | `string` | `approved`, `pending-review`, `unsandboxed`, or `unanalyzable` |
+| `status` | `string` | `approved`, `pending-review`, or `unsandboxed` (see the `unanalyzable` field below for parse failures) |
 | `note` | `string?` | Human-readable note (auto-generated on capability changes, or set with `--note`). |
 | `lifecycleScripts` | `string[]?` | npm life-cycle scripts (`preinstall`/`install`/`postinstall`) the package declares. Install-time only — not covered by runtime sandboxing. |
 | `lifecycleScriptRisks` | `string[]?` | Static risk-pattern labels matched in those scripts' commands (curl/wget, base64, chmod +x, piping into a shell, ...). A match forces `pending-review` even on unchanged content. |
 | `typosquatOf` | `string?` | Set when the package name is a likely one-character typo of a popular package. |
 | `evasionPatterns` | `string[]?` | Static code-obfuscation idioms found in the package's JS (base64-decoded strings feeding a call, indirect Function constructor access). A match forces `pending-review`. |
+| `unanalyzable` | `boolean?` | Set when some or all of the package's JS files could not be parsed. Tracked separately from `status` (which folds into `pending-review`) — what `warden ci --fail-on unanalyzable` actually checks. |
+| `observedCapabilities` | `string[]?` | Capabilities actually triggered by `warden probe` loading the package's real entry point. A runtime sample, not a proof — see [warden probe](#warden-probe). One absent from `capabilities` forces `pending-review`. |
+| `lifecyclePolicy` | `string?` | The policy (`observe`/`sandbox`/`block`) this package's life-cycle script was last run under via `warden install --lifecycle`. |
+| `lifecycleApproved` | `boolean?` | Explicit approval to run this package's life-cycle script under `block` mode (or to auto-run a non-sandboxable one), set via the `allow-always` decision. |
+| `lifecycleViolations` | `string[]?` | Capabilities actually triggered while running the life-cycle script under `--lifecycle`. Forces `pending-review`, same as a new capability found by `warden scan`. |
 
 ## Capabilities
 
@@ -794,14 +890,27 @@ Create it interactively with `warden config init`, or write it manually.
 | `[ENV]` | `env-access` | `process.env` reads |
 | `[FS-READ]` | `filesystem-read` | `readFile`, `stat`, `readdir`, `createReadStream`, ... |
 
+## What's Proven, Observed, and Statically Detected
+
+Warden mixes three fundamentally different kinds of evidence, and it matters which one you're looking at:
+
+| Signal | How it's produced | What it actually tells you |
+|---|---|---|
+| **Statically detected** (`capabilities`) | `warden scan`'s AST walk, never executes anything | "The code, as written, contains a call site that could trigger this." Misses dynamic requires it can't resolve (see below), obfuscation, and anything hidden behind runtime string-building. |
+| **Observed** (`observedCapabilities`, `lifecycleViolations`) | `warden probe` / `warden install --lifecycle` / `warden inspect-script`, which actually load or run real code | "This specific execution actually touched this." Only covers the code paths that one run took — a different input, a feature flag, or a conditional branch not hit this time stays invisible. Never a full-coverage guarantee. |
+| **Proven** | Nothing in Warden claims this | `approved` status means a human reviewed the *declared* capabilities — it is explicitly **not** a security proof (see [Security limitations](#security-limitations)). |
+
+In practice: a capability only in `capabilities` is a static claim, not yet exercised. One only in `observedCapabilities`/`lifecycleViolations` is proof the code really does it, but says nothing about every other code path. The two usually overlap for well-behaved packages — when they don't, that's exactly the signal worth reviewing, which is why either one forces the package back to `pending-review`.
+
 ## Package Statuses
 
 | Status | Meaning |
 |---|---|
 | `approved` | Capabilities reviewed and accepted. Hash matches last approval. |
-| `pending-review` | New package, or capabilities/code changed since last approval. In enforce mode: zero capabilities allowed. |
+| `pending-review` | New package, or capabilities/code/observed behaviour changed since last approval. In enforce mode: zero capabilities allowed. |
 | `unsandboxed` | Native `.node` addon — cannot be sandboxed. Runs with full OS access. |
-| `unanalyzable` | All JS files failed to parse (obfuscated code). No capability claims can be made. |
+
+Note: a package whose code entirely fails to parse is tracked via the separate `unanalyzable` lockfile field (see [Lockfile format](#wardenlockjson-format)), not a distinct `status` value — it's folded into `pending-review` like any other package needing review.
 
 ## Exit Codes
 
@@ -852,9 +961,9 @@ The AST scanner cannot detect capabilities hidden behind runtime `eval`, a genui
 
 A `.node` addon is a compiled binary loaded directly into the process. Warden detects these and marks them `unsandboxed`, but cannot restrict them at runtime.
 
-### Install-time scripts are not sandboxed
+### Install-time scripts are sandboxed only for the direct `node <file>.js` case
 
-Warden's hooks only exist once a script `require`s/`import`s a package — they cannot intercept `preinstall`/`install`/`postinstall` scripts, which run earlier, during `npm install`. `warden scan` detects and flags packages that declare these scripts (visible in the scan summary, `warden audit`, and `warden report`) so you know to review them manually. `warden inspect-script` can sandbox-run the common case — a script that is a direct `node <file>.js` invocation — but anything else (shell pipelines, `node-gyp`, prebuilt binary installers) is still outside Warden's reach and is only ever shown for manual review, never executed by Warden.
+`warden install --lifecycle` / `warden inspect-script --lifecycle` only intercept and restrict a `preinstall`/`install`/`postinstall` script when it's a direct `node <file>.js` invocation — the one case where Warden's require/import hooks can actually attach to something. Anything else (a shell pipeline, `node-gyp`, a prebuilt binary installer, `curl | sh`, `npm-run-all`, ...) is **never sandboxed or observed by Warden at all**, regardless of mode: under `sandbox`/`block` it's never auto-run (shown for manual review with its static risk patterns and an explicit allow-once/allow-always/skip decision instead); under `observe`, it just runs as the package manager would have, since Warden has no hook into it either way. Without `--lifecycle` at all, `warden install` behaves exactly as it did before this existed — scripts run unmonitored, and `warden scan` only flags that a script exists, after the fact.
 
 ### Global fetch()/WebSocket shadowing check is file-wide, not true scope analysis
 
@@ -873,6 +982,10 @@ A typosquat match forces a package back to `pending-review` — including an alr
 ### Observation mode never blocks
 
 `warden run` without `--enforce` only logs violations. This is intentional — a false positive that crashes production is worse than no protection. Test under `--enforce` in staging before enabling in production.
+
+### `warden probe` is a sample, not coverage
+
+`warden probe` only observes the code paths that one `require()`/`import()` of a package's entry point actually executes — a capability gated behind a conditional branch, a feature flag, or specific input isn't necessarily triggered just by loading the module. A clean result means "nothing fired during this one load," never "this package can't do anything else." See [warden probe](#warden-probe) and [What's proven, observed, and statically detected](#whats-proven-observed-and-statically-detected).
 
 ### SES lockdown is process-wide and irreversible
 

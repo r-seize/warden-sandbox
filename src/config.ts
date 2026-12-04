@@ -21,6 +21,19 @@ export interface WardenConfig {
   /** Scopes (e.g. "@acme") expected to resolve from a private registry, not the public
    *  npm registry. Used by `warden integrity` to flag scope confusion. */
   privateScopes?: string[];
+  /** Default settings for `warden ci`, overridable by its own CLI flags. */
+  ci?: {
+    /** Which checks make `warden ci` fail: any of 'new-capability', 'lifecycle-script',
+     *  'typosquat', 'unanalyzable', 'native'. Equivalent to repeating `--fail-on`. */
+    failOn?: string[];
+    /** A git ref (tag/commit) whose committed `warden.lock.json` is compared against
+     *  the current one to find drift. Equivalent to `--baseline`. */
+    baseline?: string;
+  };
+  /** Default life-cycle script policy for `warden install`, overridable by `--lifecycle`.
+   *  Unset means `warden install` behaves exactly as before this feature existed —
+   *  scripts run normally, no interception at all. */
+  lifecyclePolicy?: 'observe' | 'sandbox' | 'block';
 }
 
 export function readConfig(projectDir: string): WardenConfig {

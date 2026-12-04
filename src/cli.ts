@@ -18,7 +18,7 @@ import {
   LockfileData,
   LOCKFILE_NAME,
 } from './policy/lockfile';
-import { diffLockfiles } from './policy/policyDiff';
+import { diffLockfiles, DiffSummary } from './policy/policyDiff';
 import {
   printScanSummary,
   printDiffSummary,
@@ -33,6 +33,7 @@ import {
   generateJUnitReport,
   generateSarifReport,
   createProgressPrinter,
+  formatCapability,
 } from './report/cliReport';
 import chalk from 'chalk';
 import { readConfig, isIgnored, WardenConfig } from './config';
@@ -40,6 +41,7 @@ import { TyposquatOptions } from './analyzer/typosquat';
 import { parseYarnLockfile, parsePnpmLockfile, LockfileIntegrityEntry, LockfileKind } from './analyzer/lockfileParsers';
 import { analyzeLifecycleScriptRisk } from './analyzer/scriptRisk';
 import { parseApproveChoice, applyApproveChoice } from './policy/approveChoice';
+import type { Capability } from './analyzer/capabilityMap';
 import { explainPackage } from './analyzer/explainer';
 import { buildDepGraph } from './analyzer/depGraph';
 import { recommendConfig } from './policy/policyGenerator';
@@ -614,7 +616,7 @@ program
       process.exit(2);
     }
 
-    const exitCode = await executeUnderWarden(scriptPath, {
+    const result = await executeUnderWarden(scriptPath, {
       lockfile,
       enforce: opts.enforce,
       profile,
@@ -624,7 +626,7 @@ program
       stack: opts.stack,
       label: `Running ${scriptArg}`,
     });
-    process.exitCode = exitCode;
+    process.exitCode = result.exitCode;
   });
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -639,6 +641,9 @@ interface WardenExecOptions {
   stack: boolean;
   /** Printed above the mode banner, e.g. "Running script.js". */
   label: string;
+  /** Suppress the label/mode banner and the violation summary — for callers
+   *  (like `warden probe --json`) that need clean stdout to print their own JSON. */
+  quiet?: boolean;
 }
 
 /**
@@ -647,7 +652,12 @@ interface WardenExecOptions {
  * `warden inspect-script` — both ultimately just need "execute this one
  * Node.js entry file under the lockfile's policy" with the same reporting.
  */
-async function executeUnderWarden(scriptPath: string, opts: WardenExecOptions): Promise<number> {
+interface ExecuteUnderWardenResult {
+  exitCode: number;
+  violations: Array<{ pkg: string; cap: string; api: string; stack?: string }>;
+}
+
+async function executeUnderWarden(scriptPath: string, opts: WardenExecOptions): Promise<ExecuteUnderWardenResult> {
   // Capture native import() before SES's lockdown() can patch Function.
   // new Function prevents tsc (module: CommonJS) from rewriting import() → require().
   // Must be created before any require('./runtime/...') calls since loading
@@ -694,13 +704,15 @@ async function executeUnderWarden(scriptPath: string, opts: WardenExecOptions): 
     },
   });
 
-  console.log(chalk.dim(`\n[Warden] > ${opts.label}`));
+  if (!opts.quiet) {
+    console.log(chalk.dim(`\n[Warden] > ${opts.label}`));
 
-  const profileLabel    = opts.profile !== 'default' ? chalk.dim(` [${opts.profile}]`) : '';
-  const modeLabel        = opts.enforce
-    ? chalk.yellow.bold('[Warden] enforce mode active — violations will throw') + profileLabel
-    : chalk.cyan.bold('[Warden] observation mode — violations will be logged') + profileLabel;
-  console.log('\n' + modeLabel + '\n');
+    const profileLabel    = opts.profile !== 'default' ? chalk.dim(` [${opts.profile}]`) : '';
+    const modeLabel        = opts.enforce
+      ? chalk.yellow.bold('[Warden] enforce mode active — violations will throw') + profileLabel
+      : chalk.cyan.bold('[Warden] observation mode — violations will be logged') + profileLabel;
+    console.log('\n' + modeLabel + '\n');
+  }
 
   // Install CJS hook (Module._load)
   const uninstallCjs = installModuleLoaderHook(opts.lockfile, opts.enforce, onViolation, opts.profile);
@@ -740,17 +752,19 @@ async function executeUnderWarden(scriptPath: string, opts: WardenExecOptions): 
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     uninstallEsm();
-    if (violationLog.length > 0) {
-      console.log(chalk.bold(`\n[Warden] ${violationLog.length} violation(s) recorded:`));
-      for (const v of violationLog) {
-        console.log(`  ${chalk.red('-')} ${v.pkg} → ${v.api} (${v.cap})`);
+    if (!opts.quiet) {
+      if (violationLog.length > 0) {
+        console.log(chalk.bold(`\n[Warden] ${violationLog.length} violation(s) recorded:`));
+        for (const v of violationLog) {
+          console.log(`  ${chalk.red('-')} ${v.pkg} → ${v.api} (${v.cap})`);
+        }
+      } else {
+        console.log(chalk.green('\n[Warden] No capability violations detected.'));
       }
-    } else {
-      console.log(chalk.green('\n[Warden] No capability violations detected.'));
     }
   }
 
-  return exitCode;
+  return { exitCode, violations: violationLog };
 }
 
 function isEsmScript(scriptPath: string): boolean {
@@ -855,6 +869,7 @@ program
       const unsandboxedPackages: string[]           = [];
       const typosquatPackages: string[]             = [];
       const evasionPackages: string[]                = [];
+      const unanalyzablePackages: string[]           = [];
 
       for (const [key, policy] of Object.entries(lockfile.packages)) {
         for (const cap of policy.capabilities) {
@@ -865,6 +880,7 @@ program
         if (policy.status === 'unsandboxed') unsandboxedPackages.push(key);
         if (policy.typosquatOf) typosquatPackages.push(key);
         if ((policy.evasionPatterns?.length ?? 0) > 0) evasionPackages.push(key);
+        if (policy.unanalyzable) unanalyzablePackages.push(key);
       }
 
       console.log(JSON.stringify({
@@ -874,6 +890,7 @@ program
         unsandboxedPackages,
         typosquatPackages,
         evasionPackages,
+        unanalyzablePackages,
       }, null, 2));
     } else {
       printAudit(lockfile);
@@ -908,6 +925,210 @@ program
     }
   });
 
+// ─── life-cycle script helpers (shared by `install --lifecycle` and `inspect-script`) ──
+
+const LIFECYCLE_SCRIPT_NAMES = ['preinstall', 'install', 'postinstall'];
+
+// Matches a life-cycle script that is a direct `node <file>` invocation (optionally
+// with node flags), e.g. "node install.js" or "node --no-warnings ./scripts/setup.cjs".
+// Anything else (shell pipelines, node-gyp, prebuilt binary installers, npm-run-all, ...)
+// runs outside Node's module system, so Warden's require/import hooks cannot see it.
+const NODE_FILE_SCRIPT_RE = /^\s*node\s+(?:--[\w-]+(?:=\S+)?\s+)*(["']?)([^\s"']+\.(?:c?js|mjs))\1(?:\s|$)/;
+
+type LifecycleMode = 'observe' | 'sandbox' | 'block';
+const LIFECYCLE_MODES: LifecycleMode[] = ['observe', 'sandbox', 'block'];
+
+interface LifecycleScriptOutcome {
+  /** Whether Warden itself actually ran the command through its hooks. */
+  ran: boolean;
+  /** Whether the command was a direct `node <file>.js` invocation Warden can observe/enforce. */
+  sandboxable: boolean;
+  /** True if enforcement (sandbox mode) stopped it partway through on a violation. */
+  blocked: boolean;
+  /** Capability names actually triggered, when `ran` is true. */
+  violations: string[];
+  /** Static risk-pattern labels matched in the raw command text (always computed). */
+  riskPatterns: string[];
+  /** True when Warden refused to auto-run this and a human decision is needed. */
+  requiresDecision: boolean;
+  entryNotFound?: boolean;
+}
+
+/**
+ * Run (or deliberately refuse to run) one life-cycle script command under a given
+ * policy mode. Shared by `warden install --lifecycle` and `warden inspect-script
+ * --lifecycle` — same mechanism, same honesty guarantee: never claim to have
+ * observed or sandboxed a command this can't actually control.
+ */
+async function runLifecycleScript(
+  command: string,
+  pkgDir: string,
+  mode: LifecycleMode,
+  lifecycleApproved: boolean,
+  lockfile: LockfileData,
+  timeoutMs: number,
+  label: string,
+): Promise<LifecycleScriptOutcome> {
+  const riskPatterns    = analyzeLifecycleScriptRisk(command);
+  const match            = NODE_FILE_SCRIPT_RE.exec(command);
+
+  if (!match) {
+    // Not sandboxable at all — never auto-run under sandbox/block (there is nothing
+    // Warden can restrict about it). Under observe, this is exactly what the package
+    // manager would have done anyway; Warden has no hook into it either way.
+    return { ran: mode === 'observe', sandboxable: false, blocked: false, violations: [], riskPatterns, requiresDecision: mode !== 'observe' };
+  }
+
+  if (mode === 'block' && !lifecycleApproved) {
+    return { ran: false, sandboxable: true, blocked: false, violations: [], riskPatterns, requiresDecision: true };
+  }
+
+  const entryFile = path.resolve(pkgDir, match[2]);
+  if (!fs.existsSync(entryFile)) {
+    return { ran: false, sandboxable: true, blocked: false, violations: [], riskPatterns, requiresDecision: true, entryNotFound: true };
+  }
+
+  const enforce    = mode === 'sandbox';
+  const result       = await executeUnderWarden(entryFile, {
+    lockfile,
+    enforce,
+    profile: 'default' as import('./runtime/moduleLoaderHook').Profile,
+    timeoutMs,
+    json: false,
+    onViolationAction: 'log',
+    stack: false,
+    label,
+  });
+
+  const violations = [...new Set(result.violations.map(v => v.cap))];
+  return { ran: true, sandboxable: true, blocked: enforce && result.exitCode !== 0, violations, riskPatterns, requiresDecision: false };
+}
+
+/**
+ * Ask a human what to do about a life-cycle script Warden refused to auto-run
+ * (not sandboxable, or `block` mode without prior approval). Defaults to the
+ * safe choice (skip) in a non-interactive session rather than guessing.
+ */
+async function promptLifecycleDecision(
+  pkgKey: string,
+  scriptName: string,
+  command: string,
+  outcome: LifecycleScriptOutcome,
+): Promise<'allow-once' | 'allow-always' | 'skip'> {
+  console.log('');
+  console.log(chalk.bold.underline(`Life-cycle decision needed: ${pkgKey} — ${scriptName}`));
+  console.log(chalk.dim(`  Command: ${command}`));
+
+  if (outcome.entryNotFound) {
+    console.log(chalk.yellow('  Resolved entry file not found.'));
+  } else if (!outcome.sandboxable) {
+    console.log(chalk.yellow('  Not a direct `node <file>.js` invocation — Warden cannot sandbox or observe this command at all.'));
+  } else {
+    console.log(chalk.yellow('  Sandboxable, but this package has no prior approval under `block` mode.'));
+  }
+
+  if (outcome.riskPatterns.length > 0) {
+    console.log(chalk.red.bold('  Risk patterns found in this command:'));
+    for (const risk of outcome.riskPatterns) console.log(`    ${chalk.red('-')} ${risk}`);
+  } else {
+    console.log(chalk.dim('  No known risk patterns matched — this is not a guarantee the command is safe.'));
+  }
+
+  if (!outcome.sandboxable) {
+    console.log(chalk.red.bold('  Choosing allow-once/allow-always here runs it completely unprotected — Warden has no way to restrict it.'));
+  }
+
+  if (!process.stdin.isTTY) {
+    console.log(chalk.dim('  Non-interactive session — defaulting to skip. Re-run interactively, or `warden approve` the package first, to decide.'));
+    return 'skip';
+  }
+
+  const readline    = await import('node:readline');
+  const rl           = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer        = await new Promise<string>(resolve => rl.question(
+    chalk.bold('  [allow-once] run it this one time / [allow-always] approve permanently / [skip] do not run: '),
+    a => resolve(a.trim().toLowerCase()),
+  ));
+  rl.close();
+
+  if (answer === 'allow-once' || answer === 'o') return 'allow-once';
+  if (answer === 'allow-always' || answer === 'a') return 'allow-always';
+  return 'skip';
+}
+
+/** Run every declared life-cycle script in the lockfile under the chosen policy,
+ *  mutating each entry's `lifecyclePolicy`/`lifecycleApproved`/`lifecycleViolations`
+ *  in place. Used by `warden install --lifecycle` after the package manager installs
+ *  with scripts suppressed (`--ignore-scripts`), so nothing has run automatically yet. */
+async function runLifecycleScriptsForProject(
+  nodeModulesDir: string,
+  lockfile: LockfileData,
+  mode: LifecycleMode,
+  timeoutMs: number,
+): Promise<void> {
+  const entries = Object.entries(lockfile.packages).filter(([, p]) => (p.lifecycleScripts?.length ?? 0) > 0);
+  if (entries.length === 0) return;
+
+  console.log(chalk.bold(`\nWarden install — running ${entries.length} package(s)' life-cycle scripts under --lifecycle ${mode}...`));
+
+  for (const [key, entry] of entries) {
+    const name     = key.slice(0, key.lastIndexOf('@'));
+    const pkgDir    = name.startsWith('@') ? path.join(nodeModulesDir, ...name.split('/')) : path.join(nodeModulesDir, name);
+
+    let pkgJson: { scripts?: Record<string, string> };
+    try {
+      pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    } catch {
+      continue;
+    }
+    const scripts = pkgJson.scripts ?? {};
+
+    entry.lifecyclePolicy    = mode;
+    const allViolations       = new Set<string>(entry.lifecycleViolations ?? []);
+
+    for (const scriptName of entry.lifecycleScripts ?? []) {
+      const command = scripts[scriptName];
+      if (!command) continue;
+
+      let outcome = await runLifecycleScript(
+        command, pkgDir, mode, entry.lifecycleApproved ?? false, lockfile, timeoutMs,
+        `Life-cycle (${mode}): ${key} ${scriptName}`,
+      );
+
+      if (outcome.requiresDecision) {
+        const decision = await promptLifecycleDecision(key, scriptName, command, outcome);
+
+        if (decision === 'skip') {
+          console.log(chalk.yellow(`  Skipped ${key} — ${scriptName} (no decision to run it).`));
+          continue;
+        }
+
+        if (decision === 'allow-always') entry.lifecycleApproved = true;
+
+        if (outcome.sandboxable && !outcome.entryNotFound) {
+          // Re-run now that it's approved — still enforced, since we CAN protect this one.
+          outcome = await runLifecycleScript(
+            command, pkgDir, 'sandbox', true, lockfile, timeoutMs,
+            `Life-cycle (${mode}): ${key} ${scriptName}`,
+          );
+        } else if (!outcome.entryNotFound) {
+          console.log(chalk.dim(`  Running un-sandboxable command directly, with no protection: ${command}`));
+          spawnSync(command, { cwd: pkgDir, stdio: 'inherit', shell: true, timeout: timeoutMs || undefined });
+        }
+      }
+
+      for (const v of outcome.violations) allViolations.add(v);
+    }
+
+    if (allViolations.size > 0) {
+      entry.lifecycleViolations    = [...allViolations] as import('./analyzer/capabilityMap').Capability[];
+      const note                    = `Life-cycle script triggered capability(ies) under --lifecycle ${mode}: ${[...allViolations].join(', ')} — re-review required.`;
+      entry.note                    = entry.note ? `${entry.note} ${note}` : note;
+      if (entry.status === 'approved') entry.status = 'pending-review';
+    }
+  }
+}
+
 // ─── install ─────────────────────────────────────────────────────────────────
 
 program
@@ -915,15 +1136,31 @@ program
   .description('Run npm install then automatically scan and show packages needing approval')
   .option('-d, --dir <path>', 'Project directory (default: cwd)', process.cwd())
   .option('--approve-all', 'Auto-approve all new packages after install (skips review prompt)')
+  .option(
+    '--lifecycle <mode>',
+    `Intercept life-cycle scripts instead of letting them run unmonitored: ${LIFECYCLE_MODES.join(', ')}. ` +
+    'Omit entirely to keep today\'s behaviour (scripts run exactly as npm/pnpm/yarn would, unmonitored).',
+  )
+  .option('--lifecycle-timeout <ms>', 'Kill a life-cycle script that runs longer than this many milliseconds', '30000')
   .allowUnknownOption()
-  .action(async (pkgArgs: string[], opts: { dir: string; approveAll: boolean }, cmd) => {
+  .action(async (pkgArgs: string[], opts: { dir: string; approveAll: boolean; lifecycle?: string; lifecycleTimeout: string }, cmd) => {
     const projectDir    = path.resolve(opts.dir);
     const config        = readConfig(projectDir);
     const approveAll    = opts.approveAll || (config.autoApprove ?? false);
 
+    const lifecycleMode = (opts.lifecycle ?? config.lifecyclePolicy) as LifecycleMode | undefined;
+    if (lifecycleMode && !LIFECYCLE_MODES.includes(lifecycleMode)) {
+      console.error(chalk.red(`Error: Invalid --lifecycle value "${lifecycleMode}". Valid values: ${LIFECYCLE_MODES.join(', ')}`));
+      process.exit(2);
+    }
+    const lifecycleTimeoutMs = parseInt(opts.lifecycleTimeout, 10) || 30000;
+
     const pm             = detectPackageManager(projectDir);
     const unknownArgs    = cmd.args.filter((a: string) => !pkgArgs.includes(a));
     const pmArgs         = ['install', ...pkgArgs, ...unknownArgs];
+    // --ignore-scripts is supported identically by npm, pnpm, and classic Yarn — suppress
+    // automatic script execution entirely so Warden can run each one under its own policy.
+    if (lifecycleMode) pmArgs.push('--ignore-scripts');
 
     console.log(chalk.bold(`\nWarden install — running ${pm} ${pmArgs.join(' ')}\n`));
 
@@ -961,6 +1198,12 @@ program
     const newPolicies    = buildPolicyMap(results);
     const merged         = mergeLockfile(existing, newPolicies);
     writeLockfile(projectDir, merged);
+
+    if (lifecycleMode) {
+      await runLifecycleScriptsForProject(nodeModulesDir, merged, lifecycleMode, lifecycleTimeoutMs);
+      merged.generatedAt = new Date().toISOString();
+      writeLockfile(projectDir, merged);
+    }
 
     const newPending = Object.entries(merged.packages).filter(([, p]) => p.status === 'pending-review');
 
@@ -1096,16 +1339,6 @@ program
     printExplain(result);
   });
 
-// ─── inspect-script ──────────────────────────────────────────────────────────
-
-const LIFECYCLE_SCRIPT_NAMES = ['preinstall', 'install', 'postinstall'];
-
-// Matches a life-cycle script that is a direct `node <file>` invocation (optionally
-// with node flags), e.g. "node install.js" or "node --no-warnings ./scripts/setup.cjs".
-// Anything else (shell pipelines, node-gyp, prebuilt binary installers, npm-run-all, ...)
-// runs outside Node's module system, so Warden's require/import hooks cannot see it.
-const NODE_FILE_SCRIPT_RE = /^\s*node\s+(?:--[\w-]+(?:=\S+)?\s+)*(["']?)([^\s"']+\.(?:c?js|mjs))\1(?:\s|$)/;
-
 program
   .command('inspect-script <pkg> [script]')
   .description("Review (and sandbox-run when possible) a package's npm life-cycle script before approving it")
@@ -1113,10 +1346,16 @@ program
   .option('--enforce', 'Block capability violations instead of just logging them')
   .option('--profile <profile>', 'Policy profile: strict, default, or lenient')
   .option('--timeout <ms>', 'Kill the script if it runs longer than this many milliseconds')
+  .option(
+    '--lifecycle <mode>',
+    `Apply a full life-cycle policy instead of just --enforce: ${LIFECYCLE_MODES.join(', ')}. ` +
+    "'block' refuses to run without prior approval and offers an allow-once/allow-always/skip decision, " +
+    'same as `warden install --lifecycle`.',
+  )
   .action(async (
     pkgArg: string,
     scriptArg: string | undefined,
-    opts: { dir: string; enforce: boolean; profile?: string; timeout?: string },
+    opts: { dir: string; enforce: boolean; profile?: string; timeout?: string; lifecycle?: string },
   ) => {
     const projectDir        = path.resolve(opts.dir);
     const nodeModulesDir    = path.join(projectDir, 'node_modules');
@@ -1171,13 +1410,55 @@ program
     const profile      = (opts.profile ?? config.profile ?? 'default') as import('./runtime/moduleLoaderHook').Profile;
     const timeoutMs    = opts.timeout ? parseInt(opts.timeout, 10) : 0;
 
+    const lifecycleMode = opts.lifecycle as LifecycleMode | undefined;
+    if (lifecycleMode && !LIFECYCLE_MODES.includes(lifecycleMode)) {
+      console.error(chalk.red(`Error: Invalid --lifecycle value "${lifecycleMode}". Valid values: ${LIFECYCLE_MODES.join(', ')}`));
+      process.exit(2);
+    }
+
     let anyFailed = false;
+    const pkgKey = Object.keys(lockfile.packages).find(k => k.slice(0, k.lastIndexOf('@')) === pkgArg);
 
     for (const scriptName of targets) {
       const command = scripts[scriptName];
       console.log('');
       console.log(chalk.bold.underline(`Warden Inspect: ${pkgArg} — ${scriptName}`));
       console.log(chalk.dim(`  Command: ${command}`));
+
+      if (lifecycleMode) {
+        const entry       = pkgKey ? lockfile.packages[pkgKey] : undefined;
+        let outcome         = await runLifecycleScript(
+          command, pkgDir, lifecycleMode, entry?.lifecycleApproved ?? false, lockfile, timeoutMs,
+          `Inspecting (${lifecycleMode}): ${pkgArg} ${scriptName}`,
+        );
+
+        if (outcome.requiresDecision) {
+          const decision = await promptLifecycleDecision(pkgArg, scriptName, command, outcome);
+          if (decision === 'skip') {
+            console.log(chalk.yellow(`  Skipped — no decision to run it.`));
+            continue;
+          }
+          if (decision === 'allow-always' && entry) entry.lifecycleApproved = true;
+          if (outcome.sandboxable && !outcome.entryNotFound) {
+            outcome = await runLifecycleScript(
+              command, pkgDir, 'sandbox', true, lockfile, timeoutMs,
+              `Inspecting (${lifecycleMode}): ${pkgArg} ${scriptName}`,
+            );
+          } else if (!outcome.entryNotFound) {
+            console.log(chalk.dim(`  Running un-sandboxable command directly, with no protection: ${command}`));
+            spawnSync(command, { cwd: pkgDir, stdio: 'inherit', shell: true, timeout: timeoutMs || undefined });
+          }
+          if (entry && decision === 'allow-always') writeLockfile(projectDir, lockfile);
+        }
+
+        if (outcome.violations.length > 0) {
+          console.log(chalk.red.bold(`  Observed capability(ies): ${outcome.violations.join(', ')}`));
+          anyFailed = true;
+        } else if (outcome.ran) {
+          console.log(chalk.green('  No capability violations observed.'));
+        }
+        continue;
+      }
 
       const match = NODE_FILE_SCRIPT_RE.exec(command);
       if (!match) {
@@ -1199,7 +1480,7 @@ program
         continue;
       }
 
-      const exitCode = await executeUnderWarden(entryFile, {
+      const result = await executeUnderWarden(entryFile, {
         lockfile,
         enforce: opts.enforce,
         profile,
@@ -1209,11 +1490,211 @@ program
         stack: false,
         label: `Inspecting ${pkgArg} — ${scriptName} (${command})`,
       });
-      if (exitCode !== 0) anyFailed = true;
+      if (result.exitCode !== 0) anyFailed = true;
     }
 
     console.log('');
     process.exit(anyFailed ? 1 : 0);
+  });
+
+// ─── probe ───────────────────────────────────────────────────────────────────
+
+/** Resolve a package's real entry file from its node_modules directory, the way Node itself would. */
+function resolvePackageEntryFile(nodeModulesDir: string, pkgName: string): string | null {
+  const pkgDir = pkgName.startsWith('@')
+    ? path.join(nodeModulesDir, ...pkgName.split('/'))
+    : path.join(nodeModulesDir, pkgName);
+  if (!fs.existsSync(pkgDir)) return null;
+  try {
+    return require.resolve(pkgDir);
+  } catch {
+    return null;
+  }
+}
+
+interface ProbeOutcome {
+  name: string;
+  resolvable: boolean;
+  error?: string;
+  observedCapabilities: Capability[];
+  violations: Array<{ pkg: string; cap: string; api: string }>;
+}
+
+/**
+ * Load one package's real entry point under Warden's hooks and record which
+ * capabilities actually fire — a runtime sample of what the AST scanner might
+ * have missed (a dynamic `require(variable)`, runtime string-building, light
+ * obfuscation), not a full-coverage guarantee: only the code paths this one
+ * load actually executes are observed.
+ */
+async function probeOnePackage(
+  projectDir: string,
+  pkgName: string,
+  lockfile: LockfileData,
+  enforce: boolean,
+  timeoutMs: number,
+): Promise<ProbeOutcome> {
+  const nodeModulesDir    = path.join(projectDir, 'node_modules');
+  const entryFile          = resolvePackageEntryFile(nodeModulesDir, pkgName);
+
+  if (!entryFile) {
+    return {
+      name: pkgName,
+      resolvable: false,
+      error: 'could not resolve an entry point (missing/unreadable package.json, or no matching export)',
+      observedCapabilities: [],
+      violations: [],
+    };
+  }
+
+  const result = await executeUnderWarden(entryFile, {
+    lockfile,
+    enforce,
+    profile: 'default' as import('./runtime/moduleLoaderHook').Profile,
+    timeoutMs,
+    json: false,
+    onViolationAction: 'log',
+    stack: false,
+    label: `Probing ${pkgName}`,
+    quiet: true,
+  });
+
+  const observedCapabilities = [...new Set(result.violations.map(v => v.cap))].sort() as Capability[];
+  return { name: pkgName, resolvable: true, observedCapabilities, violations: result.violations };
+}
+
+/** Merge a probe outcome into the lockfile: records observedCapabilities, and forces
+ *  pending-review when a capability was observed that the static scan never declared. */
+function applyProbeOutcome(lockfile: LockfileData, key: string, outcome: ProbeOutcome): boolean {
+  const entry = lockfile.packages[key];
+  if (!entry || !outcome.resolvable) return false;
+
+  entry.observedCapabilities = outcome.observedCapabilities;
+  const staticCaps           = new Set(entry.capabilities);
+  const undeclared           = outcome.observedCapabilities.filter(c => !staticCaps.has(c));
+
+  if (undeclared.length > 0) {
+    const note    = `warden probe observed capability(ies) the static scan missed: ${undeclared.join(', ')} — re-review required.`;
+    entry.note    = entry.note ? `${entry.note} ${note}` : note;
+    if (entry.status === 'approved') entry.status = 'pending-review';
+    return true;
+  }
+  return false;
+}
+
+program
+  .command('probe [pkg]')
+  .description('Observe which capabilities a package actually triggers when its real entry point is loaded (not a full-coverage guarantee — see README)')
+  .option('-d, --dir <path>', 'Project directory (default: cwd)', process.cwd())
+  .option('--all', 'Probe every package in the lockfile, one at a time, each in its own process')
+  .option('--enforce', 'Block on the first observed violation instead of just logging it')
+  .option('--timeout <ms>', 'Kill a probe that runs longer than this many milliseconds', '10000')
+  .option('--json', 'Output machine-readable JSON')
+  .action(async (pkgArg: string | undefined, opts: { dir: string; all: boolean; enforce: boolean; timeout: string; json: boolean }) => {
+    const projectDir    = path.resolve(opts.dir);
+    const lockfile      = readLockfile(projectDir);
+
+    if (!lockfile) {
+      console.error(chalk.red('Error: No warden.lock.json found.'));
+      console.error(chalk.dim('  Run `warden scan` first to generate the lockfile.'));
+      process.exit(2);
+    }
+
+    if (!opts.all && !pkgArg) {
+      console.error(chalk.red('Error: Specify a package name or use --all.'));
+      console.error(chalk.dim('  Examples: warden probe axios   or   warden probe --all'));
+      process.exit(2);
+    }
+
+    const timeoutMs = parseInt(opts.timeout, 10) || 10000;
+
+    if (!opts.json) {
+      console.log('');
+      console.log(chalk.bold.underline('Warden Probe'));
+      console.log(chalk.dim('  Loads each package\'s real entry point and observes what it actually touches.'));
+      console.log(chalk.dim('  This executes third-party code — it is a runtime sample, not a security proof.'));
+      console.log('');
+    }
+
+    let outcomes: ProbeOutcome[];
+    let anyChanged = false;
+
+    if (opts.all) {
+      // One subprocess per package: a fresh require cache and SES/lockdown state each
+      // time, a per-package timeout that can't be defeated by a hung/looping package,
+      // and immunity to one probed package calling process.exit() and killing the sweep.
+      const cliScript    = process.argv[1];
+      const names         = [...new Set(Object.keys(lockfile.packages).map(k => k.slice(0, k.lastIndexOf('@'))))];
+      outcomes            = [];
+
+      for (const name of names) {
+        if (!opts.json) process.stdout.write(chalk.dim(`  probing ${name}...`));
+        const args = [cliScript, 'probe', name, '--dir', projectDir, '--json', '--timeout', String(timeoutMs)];
+        if (opts.enforce) args.push('--enforce');
+        const spawned = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: timeoutMs + 5000 });
+        let outcome: ProbeOutcome;
+        try {
+          outcome = JSON.parse(spawned.stdout) as ProbeOutcome;
+        } catch {
+          outcome = { name, resolvable: false, error: spawned.stderr?.trim() || 'probe subprocess failed or timed out', observedCapabilities: [], violations: [] };
+        }
+        outcomes.push(outcome);
+        if (!opts.json) console.log(outcome.resolvable ? chalk.dim(' done') : chalk.yellow(' skipped'));
+      }
+    } else {
+      outcomes = [await probeOnePackage(projectDir, pkgArg!, lockfile, opts.enforce, timeoutMs)];
+    }
+
+    for (const outcome of outcomes) {
+      const key = Object.keys(lockfile.packages).find(k => k.slice(0, k.lastIndexOf('@')) === outcome.name);
+      if (key && applyProbeOutcome(lockfile, key, outcome)) anyChanged = true;
+    }
+
+    if (anyChanged) {
+      lockfile.generatedAt = new Date().toISOString();
+      writeLockfile(projectDir, lockfile);
+    }
+
+    if (opts.json) {
+      console.log(JSON.stringify(opts.all ? { outcomes, lockfileUpdated: anyChanged } : outcomes[0], null, 2));
+      const anyUndeclared = outcomes.some(o => {
+        const key = Object.keys(lockfile.packages).find(k => k.slice(0, k.lastIndexOf('@')) === o.name);
+        const staticCaps = new Set(key ? lockfile.packages[key].capabilities : []);
+        return o.observedCapabilities.some(c => !staticCaps.has(c));
+      });
+      process.exit(anyUndeclared ? 1 : 0);
+    }
+
+    console.log('');
+    let anyUndeclared = false;
+    for (const outcome of outcomes) {
+      if (!outcome.resolvable) {
+        console.log(`  ${chalk.yellow('~')} ${chalk.bold(outcome.name)}  ${chalk.dim(outcome.error ?? 'not resolvable')}`);
+        continue;
+      }
+      const key          = Object.keys(lockfile.packages).find(k => k.slice(0, k.lastIndexOf('@')) === outcome.name);
+      const staticCaps    = new Set(key ? lockfile.packages[key].capabilities : []);
+      const undeclared     = outcome.observedCapabilities.filter(c => !staticCaps.has(c));
+      if (undeclared.length > 0) anyUndeclared = true;
+
+      if (outcome.observedCapabilities.length === 0) {
+        console.log(`  ${chalk.green('+')} ${chalk.bold(outcome.name)}  ${chalk.dim('no capabilities observed')}`);
+      } else {
+        const capStr = outcome.observedCapabilities.map(formatCapability).join('  ');
+        console.log(`  ${undeclared.length > 0 ? chalk.red('!') : chalk.green('+')} ${chalk.bold(outcome.name)}  ${capStr}`);
+        if (undeclared.length > 0) {
+          console.log(`      ${chalk.red(`undeclared by static scan: ${undeclared.join(', ')} — forced back to pending-review`)}`);
+        }
+      }
+    }
+
+    console.log('');
+    if (anyChanged) {
+      console.log(chalk.yellow(`  ${LOCKFILE_NAME} updated with observed capabilities.`));
+    }
+    console.log('');
+
+    process.exit(anyUndeclared ? 1 : 0);
   });
 
 // ─── unapprove ───────────────────────────────────────────────────────────────
@@ -1485,19 +1966,88 @@ interface CiAuditResult {
   unsandboxedPackages: string[];
   typosquatPackages: string[];
   evasionPackages: string[];
+  unanalyzablePackages: string[];
 }
 
 const CI_HIGH_RISK_CAPS = new Set(['network', 'process-spawn', 'dynamic-code', 'native-binding']);
+
+/** Valid `--fail-on` check names, and which `CiAuditResult` list each one reads from
+ *  (the lockfile as committed — same source `warden audit` already reports on). */
+const CI_FAIL_ON_CHECKS = ['new-capability', 'lifecycle-script', 'typosquat', 'unanalyzable', 'native'] as const;
+type CiFailOnCheck = typeof CI_FAIL_ON_CHECKS[number];
+
+const CI_AUDIT_LIST_BY_CHECK: Record<Exclude<CiFailOnCheck, 'new-capability'>, keyof CiAuditResult> = {
+  'lifecycle-script': 'lifecycleScriptPackages',
+  'typosquat': 'typosquatPackages',
+  'unanalyzable': 'unanalyzablePackages',
+  'native': 'unsandboxedPackages',
+};
+
+/** Read `warden.lock.json` as it was committed at a given git ref (tag/commit/branch). */
+function readLockfileAtRef(projectDir: string, ref: string): LockfileData | null {
+  const result = spawnSync('git', ['show', `${ref}:${LOCKFILE_NAME}`], { cwd: projectDir, encoding: 'utf8' });
+  if (result.status !== 0 || !result.stdout) return null;
+  try {
+    return JSON.parse(result.stdout) as LockfileData;
+  } catch {
+    return null;
+  }
+}
+
+/** Violations found by comparing the current committed lockfile against a baseline ref —
+ *  only NEW occurrences of a `--fail-on` category count; anything already present at the
+ *  baseline is assumed already reviewed and isn't re-flagged just for existing. */
+function collectBaselineViolations(diff: DiffSummary, failOn: Set<CiFailOnCheck>): string[] {
+  const violations: string[] = [];
+  for (const d of diff.diffs) {
+    if (d.kind === 'unchanged' || d.kind === 'removed-package') continue;
+
+    if (failOn.has('new-capability') && d.addedCapabilities.length > 0) {
+      violations.push(`${d.key}: new capabilities since baseline: ${d.addedCapabilities.join(', ')}`);
+    }
+    if (failOn.has('typosquat') && d.typosquatOf) {
+      violations.push(`${d.key}: typosquat of "${d.typosquatOf}" since baseline`);
+    }
+    if (failOn.has('lifecycle-script') && d.newLifecycleScripts.length > 0) {
+      violations.push(`${d.key}: new life-cycle script(s) since baseline: ${d.newLifecycleScripts.join(', ')}`);
+    }
+    if (failOn.has('native') && d.newPolicy?.status === 'unsandboxed' && d.oldPolicy?.status !== 'unsandboxed') {
+      violations.push(`${d.key}: became a native addon since baseline`);
+    }
+    if (failOn.has('unanalyzable') && d.newPolicy?.unanalyzable && !d.oldPolicy?.unanalyzable) {
+      violations.push(`${d.key}: became unanalyzable since baseline`);
+    }
+  }
+  return violations;
+}
 
 program
   .command('ci')
   .description('Run integrity, verify, and audit together as a single CI gate (one exit code)')
   .option('-d, --dir <path>', 'Project directory (default: cwd)', process.cwd())
   .option('--strict', 'Also fail on native addons and any declared life-cycle script (not just ones already flagged as risky)')
+  .option(
+    '--fail-on <check>',
+    `Fail the gate on this check, from the committed lockfile: ${CI_FAIL_ON_CHECKS.join(', ')}. Repeatable. 'typosquat' is always enforced by \`warden verify\` regardless — listing it here is just explicit documentation of your policy.`,
+    (value: string, previous: string[]) => previous.concat([value]),
+    [] as string[],
+  )
+  .option('--baseline <ref>', 'Compare the current lockfile against the one committed at this git ref (tag/commit/branch); only NEW occurrences of a --fail-on check count')
   .option('--json', 'Output a single machine-readable JSON summary')
-  .action((opts: { dir: string; strict: boolean; json: boolean }) => {
+  .action((opts: { dir: string; strict: boolean; failOn: string[]; baseline?: string; json: boolean }) => {
     const projectDir    = path.resolve(opts.dir);
     const cliScript      = process.argv[1];
+    const config         = readConfig(projectDir);
+
+    const failOnInput = opts.failOn.length > 0 ? opts.failOn : (config.ci?.failOn ?? []);
+    const invalidCheck = failOnInput.find(c => !CI_FAIL_ON_CHECKS.includes(c as CiFailOnCheck));
+    if (invalidCheck) {
+      console.error(chalk.red(`Error: Unknown --fail-on check "${invalidCheck}". Valid values: ${CI_FAIL_ON_CHECKS.join(', ')}`));
+      process.exit(2);
+    }
+    const failOn = new Set(failOnInput as CiFailOnCheck[]);
+
+    const baselineRef = opts.baseline ?? config.ci?.baseline;
 
     const runSubcommand = (name: string): { status: number; stdout: string; stderr: string } => {
       const result = spawnSync(process.execPath, [cliScript, name, '--dir', projectDir, '--json'], { encoding: 'utf8' });
@@ -1561,7 +2111,54 @@ program
       }
     }
 
-    const ok = integrityStatus !== 'failed' && verifyResult.ok && strictViolations.length === 0;
+    // --baseline: compare the committed lockfile against the one at a git ref.
+    let baselineError: string | null       = null;
+    let baselineSummary: DiffSummary | null = null;
+    const baselineViolations: string[]      = [];
+
+    if (baselineRef) {
+      const baselineLock    = readLockfileAtRef(projectDir, baselineRef);
+      const currentLock     = readLockfile(projectDir);
+      if (!baselineLock || !currentLock) {
+        baselineError = `Could not read ${LOCKFILE_NAME} at ref "${baselineRef}" (or the current one) — make sure it's committed there.`;
+      } else {
+        baselineSummary = diffLockfiles(baselineLock, currentLock);
+        // Only gates the build when combined with --fail-on; used alone, --baseline is
+        // purely informational (shows drift without failing anything).
+        baselineViolations.push(...collectBaselineViolations(baselineSummary, failOn));
+      }
+    }
+
+    // --fail-on: granular checks against the committed lockfile (same source `warden
+    // audit` reports on). 'typosquat' is already unconditionally enforced by `verify`
+    // itself (see policy/lockfile.ts), so listing it here never changes the outcome —
+    // it's accepted anyway so a team's CI config can spell out its full policy explicitly.
+    //
+    // When --baseline is also given, this unconditional check is skipped — a baseline's
+    // whole point is to grandfather in pre-existing issues and only gate on what's NEW,
+    // which `baselineViolations` above already covers using the same --fail-on set.
+    const failOnViolations: string[] = [];
+    if (auditResult && !baselineRef) {
+      for (const check of failOn) {
+        if (check === 'new-capability') continue; // sourced from verify's own violations below
+        const list = auditResult[CI_AUDIT_LIST_BY_CHECK[check]] as string[];
+        for (const key of list) {
+          failOnViolations.push(`${key}: ${check} — not allowed under --fail-on ${check}`);
+        }
+      }
+      if (failOn.has('new-capability')) {
+        for (const v of verifyResult.violations) {
+          if (v.includes('new capabilities detected')) failOnViolations.push(v);
+        }
+      }
+    }
+
+    const ok = integrityStatus !== 'failed'
+      && verifyResult.ok
+      && strictViolations.length === 0
+      && failOnViolations.length === 0
+      && !baselineError
+      && baselineViolations.length === 0;
 
     if (opts.json) {
       console.log(JSON.stringify({
@@ -1570,6 +2167,24 @@ program
         verify: { ...verifyResult, error: verifyError },
         audit: auditResult ? { total: auditResult.total, highRisk: highRiskCount } : null,
         strict: opts.strict ? { ok: strictViolations.length === 0, violations: strictViolations } : null,
+        failOn: failOn.size > 0 ? {
+          checks: [...failOn],
+          ok: failOnViolations.length === 0,
+          violations: failOnViolations,
+          appliedViaBaseline: Boolean(baselineRef),
+        } : null,
+        baseline: baselineRef ? {
+          ref: baselineRef,
+          ok: !baselineError && baselineViolations.length === 0,
+          error: baselineError,
+          violations: baselineViolations,
+          summary: baselineSummary ? {
+            newPackages: baselineSummary.newPackages,
+            removedPackages: baselineSummary.removedPackages,
+            packagesWithNewCapabilities: baselineSummary.packagesWithNewCapabilities,
+            packagesWithNewRiskFlags: baselineSummary.packagesWithNewRiskFlags,
+          } : null,
+        } : null,
       }, null, 2));
       process.exit(ok ? 0 : 1);
     }
@@ -1613,6 +2228,36 @@ program
       } else {
         console.log(`  ${chalk.red('x')} strict      ${chalk.red(`${strictViolations.length} violation(s)`)}`);
         for (const v of strictViolations) {
+          console.log(`      ${chalk.red('-')} ${v}`);
+        }
+      }
+    }
+
+    if (failOn.size > 0 && !baselineRef) {
+      const label = `fail-on [${[...failOn].join(', ')}]`;
+      if (failOnViolations.length === 0) {
+        console.log(`  ${chalk.green('+')} ${label}  ${chalk.green('ok')}`);
+      } else {
+        console.log(`  ${chalk.red('x')} ${label}  ${chalk.red(`${failOnViolations.length} violation(s)`)}`);
+        for (const v of failOnViolations) {
+          console.log(`      ${chalk.red('-')} ${v}`);
+        }
+      }
+    } else if (failOn.size > 0 && baselineRef) {
+      console.log(chalk.dim(`  ~ fail-on [${[...failOn].join(', ')}]  applied against --baseline below (pre-existing issues are grandfathered in)`));
+    }
+
+    if (baselineRef) {
+      if (baselineError) {
+        console.log(`  ${chalk.red('x')} baseline    ${chalk.red(baselineError)}`);
+      } else if (baselineViolations.length === 0) {
+        console.log(`  ${chalk.green('+')} baseline    ${chalk.green('ok')} ${chalk.dim(`(vs ${baselineRef})`)}`);
+        if (baselineSummary && (baselineSummary.newPackages > 0 || baselineSummary.packagesWithNewCapabilities > 0 || baselineSummary.packagesWithNewRiskFlags > 0)) {
+          console.log(chalk.dim(`      ${baselineSummary.newPackages} new package(s), ${baselineSummary.packagesWithNewCapabilities} with new capabilities, ${baselineSummary.packagesWithNewRiskFlags} with new risk flags — none matched --fail-on`));
+        }
+      } else {
+        console.log(`  ${chalk.red('x')} baseline    ${chalk.red(`${baselineViolations.length} violation(s) since ${baselineRef}`)}`);
+        for (const v of baselineViolations) {
           console.log(`      ${chalk.red('-')} ${v}`);
         }
       }

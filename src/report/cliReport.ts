@@ -402,6 +402,15 @@ export function printAudit(lock: LockfileData): void {
     }
     console.log('');
   }
+
+  const unanalyzablePackages = entries.filter(([, p]) => p.unanalyzable);
+  if (unanalyzablePackages.length > 0) {
+    console.log(chalk.magenta.bold(`  UNANALYZABLE (some JS could not be parsed — capabilities may be incomplete)`));
+    for (const [key] of unanalyzablePackages) {
+      console.log(`    ${chalk.magenta('[UNANALYZABLE]')} ${key}`);
+    }
+    console.log('');
+  }
 }
 
 // ─── Progress bar ────────────────────────────────────────────────────────────

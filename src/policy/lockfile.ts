@@ -26,6 +26,28 @@ export interface PackagePolicy {
   typosquatOf?: string;
   /** Static code-obfuscation idioms found in the package's JS. See astEngine.ts / scriptRisk.ts. */
   evasionPatterns?: string[];
+  /** Set when some or all of the package's JS files could not be parsed (non-standard
+   *  syntax or obfuscation). Tracked separately from `status`, since an unanalyzable
+   *  package's status is folded into 'pending-review' — this is what `warden ci
+   *  --fail-on unanalyzable` actually checks. */
+  unanalyzable?: boolean;
+  /** Capabilities actually triggered by `warden probe` loading this package's real entry
+   *  point — a runtime sample, not a proof. A capability observed here but absent from
+   *  `capabilities` (the static scan) means the AST scanner missed something (a dynamic
+   *  `require(variable)`, runtime string-building, etc.) and forces 'pending-review'. */
+  observedCapabilities?: Capability[];
+  /** The life-cycle policy this package's install-time script was last run under
+   *  ('observe'/'sandbox'/'block' — see `warden install --lifecycle`). */
+  lifecyclePolicy?: 'observe' | 'sandbox' | 'block';
+  /** Explicit human approval to run this package's life-cycle script under `block`
+   *  mode (or to auto-run a non-sandboxable one under any mode). Set via the
+   *  allow-always decision; reset by `warden unapprove`. */
+  lifecycleApproved?: boolean;
+  /** Capabilities actually triggered while running this package's life-cycle script
+   *  under `warden install --lifecycle sandbox/observe`. A non-empty list downgrades
+   *  an 'approved' package back to 'pending-review' — the script did something its
+   *  static capabilities didn't account for. */
+  lifecycleViolations?: Capability[];
 }
 
 export interface LockfileData {

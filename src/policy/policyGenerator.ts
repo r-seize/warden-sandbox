@@ -33,8 +33,9 @@ export function packageScanResultToPolicy(result: PackageScanResult): PackagePol
 
   if (result.hasNativeBindings) {
     policy.note = 'Package contains native .node addon(s). Cannot be sandboxed — runs with full system access.';
-  } else if (result.unanalyzableFiles.length > 0) {
-    policy.note = `${result.unanalyzableFiles.length} file(s) could not be parsed (may use non-standard syntax or be obfuscated). Capabilities may be incomplete.`;
+  } else if (result.unanalyzableFiles.length > 0 || result.status === 'unanalyzable') {
+    policy.unanalyzable    = true;
+    policy.note            = `${result.unanalyzableFiles.length} file(s) could not be parsed (may use non-standard syntax or be obfuscated). Capabilities may be incomplete.`;
   }
 
   if (result.lifecycleScripts.length > 0) {
