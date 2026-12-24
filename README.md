@@ -1002,3 +1002,7 @@ BSD 3-Clause License — Copyright (c) 2026, r-seize. See [LICENSE](LICENSE).
 ## Contributing
 
 Issues and pull requests are welcome at [github.com/r-seize/warden-sandbox](https://github.com/r-seize/warden-sandbox).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
